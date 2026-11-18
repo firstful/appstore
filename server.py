@@ -30,6 +30,9 @@ DATA = Path(os.environ.get("STORE_DATA", "/data"))
 DATA.mkdir(parents=True, exist_ok=True)
 TOKEN = os.environ.get("APPSTORE_PUBLISH_TOKEN", "")
 
+# Root CA cert for internal *.homelab.internal services. Baked into image.
+CA_CERT = Path(os.environ.get("CA_CERT_PATH", "/app/ca.crt"))
+
 app = FastAPI(title="Sutliff Apps Store")
 
 
@@ -196,6 +199,18 @@ def index():
     <div class="meta">{meta}</div>
     {btn}
   </div>
+  <div class="card" style="margin-top:16px">
+    <h2 style="font-size:1.1rem;margin:0 0 8px">Internal Root CA</h2>
+    <p style="opacity:.7;font-size:.88rem;margin:0 0 12px;line-height:1.5">
+      Install this once to trust all <code>*.homelab.internal</code> services
+      (Pocket config, LLM, etc.) over HTTPS.
+    </p>
+    <a class="btn" href="/ca.crt" download>Download CA cert</a>
+    <p style="opacity:.5;font-size:.78rem;margin-top:10px;line-height:1.4">
+      Android: Settings &rarr; Security &rarr; Install from storage &rarr; CA certificate.<br>
+      Then retry Config import in Pocket.
+    </p>
+  </div>
   <p class="foot">Other endpoints: <a href="/apps.json">catalog</a> ·
   <a href="/health">health</a></p>
 </body></html>""", headers=NO_CACHE_HEADERS)
@@ -204,6 +219,23 @@ def index():
 @app.get("/health")
 def health():
     return {"status": "ok", "store": "sutliff-apps"}
+
+
+@app.get("/ca.crt")
+def root_ca():
+    """Serve the Sutliff homelab internal root CA certificate.
+
+    Android users install this once; afterwards every *.homelab.internal
+    service (pocket-cfg, llm, etc.) is trusted without per-app CA pinning.
+    """
+    if not CA_CERT.exists():
+        raise HTTPException(404, "root CA not available")
+    return FileResponse(
+        CA_CERT,
+        media_type="application/x-x509-ca-cert",
+        filename="sutliff-homelab-root-ca.crt",
+        headers=NO_CACHE_HEADERS,
+    )
 
 
 @app.get("/apps.json")
