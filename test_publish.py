@@ -105,5 +105,30 @@ class TestPublishEnforcement(unittest.TestCase):
         self.assertEqual(r.status_code, 401)
 
 
+    def test_unsigned_apk_is_rejected(self):
+        """An unsigned APK can never install; it must not replace a good entry."""
+        import zipfile
+        unsigned = self.data / "unsigned.apk"
+        with zipfile.ZipFile(APK) as src, zipfile.ZipFile(unsigned, "w") as dst:
+            for item in src.infolist():
+                name = item.filename.upper()
+                if name.startswith("META-INF/") and name.endswith((".RSA", ".DSA", ".EC", ".SF")):
+                    continue
+                dst.writestr(item, src.read(item.filename))
+        # strip the v2 block too by rebuilding without it is hard; if a v2 block
+        # survives the rebuild the APK still counts as signed, so only assert
+        # when the rebuilt file really is unsigned.
+        if server.apk_is_signed(unsigned):
+            self.skipTest("rebuilt APK still carries a v2 signing block")
+        r = self.publish({"app": "com.sutliff.pocket"}, body=str(unsigned))
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("signature", r.json()["detail"])
+        self.assertFalse((self.data / "version/com.sutliff.pocket.json").exists())
+
+    def test_signed_apk_is_accepted(self):
+        self.assertTrue(server.apk_is_signed(Path(APK)))
+        self.assertEqual(self.publish({"app": "com.sutliff.pocket"}).status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

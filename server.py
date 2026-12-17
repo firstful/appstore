@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import shutil
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -80,6 +81,40 @@ def apk_version_code(path: Path) -> int | None:
         # Never let enrichment break the catalog — an unparseable APK simply
         # has no versionCode, which is the pre-existing behaviour.
         return None
+
+
+def apk_is_signed(path: Path) -> bool:
+    """Whether the APK carries any real signature.
+
+    Android refuses to install an unsigned APK, so one reaching the catalog
+    turns a working entry into a dead download. Accepts either scheme: a v1
+    JAR signature (META-INF/*.RSA|DSA|EC) or a v2/v3 APK Signing Block (which
+    lives just before the central directory and has no META-INF entry).
+    """
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            if any(n.upper().startswith("META-INF/") and n.upper().endswith((".RSA", ".DSA", ".EC"))
+                   for n in names):
+                return True
+            # v2/v3: the signing block sits immediately before the central
+            # directory and ends with a 16-byte magic; there is no META-INF
+            # entry for it.
+            with open(path, "rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - 65536))
+                tail = fh.read()
+            idx = tail.rfind(b"PK\x05\x06")
+            if idx < 0:
+                return False
+            cd_off = int.from_bytes(tail[idx + 16:idx + 20], "little")
+            with open(path, "rb") as fh:
+                fh.seek(max(0, cd_off - 24))
+                block = fh.read(24)
+            return b"APK Sig Block 42" in block
+    except Exception:
+        return False
 
 
 def catalog() -> list[dict]:
@@ -290,6 +325,13 @@ async def publish(store_dir: str, file: str,
         staged.unlink(missing_ok=True)
         raise HTTPException(422, "cannot read versionCode from the uploaded APK "
                                  "(unparseable AndroidManifest) — refusing to publish blind")
+
+    # An unsigned APK can never be installed by Android, so publishing one only
+    # replaces a working catalog entry with a dead download.
+    if not apk_is_signed(staged):
+        staged.unlink(missing_ok=True)
+        raise HTTPException(422, "uploaded APK carries no signature (no v1 META-INF "
+                                 "block and no APK Signing Block) — refusing to publish")
 
     # Monotonicity: Android itself refuses a non-increasing versionCode, so a
     # publish that would regress or duplicate only creates a permanently
