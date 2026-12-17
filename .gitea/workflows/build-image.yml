@@ -29,10 +29,16 @@ jobs:
       sha: ${{ github.sha }}
     secrets: inherit
 
+  # Kept as its own job (not part of the image build) so a failing test never
+  # blocks the image from being published: a store that refuses bad publishes
+  # is better deployed with a red test than not deployed at all.
   test:
     runs-on: [self-hosted]
     container:
-      image: python:3.12-slim
+      # Must ship node: actions/checkout@v4 is a node action and fails with
+      # exit 127 on a bare python image. Python comes from apt.
+      image: node:22-bookworm
+      # runner-config defaults are REPLACED by this; re-mount the shared cache.
       options: --user root -v build-cache:/cache
     env:
       PIP_CACHE_DIR: /cache/pip
@@ -45,5 +51,10 @@ jobs:
       - name: Unit tests (axml + publish enforcement)
         run: |
           set -eu
-          pip install --quiet fastapi python-multipart pytest httpx
-          python3 -m pytest -q test_axml.py test_publish.py
+          apt-get update -qq
+          apt-get install -y -qq python3 python3-venv >/dev/null
+          # Debian's python3 is PEP-668 externally managed: a venv, never
+          # --break-system-packages.
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet fastapi python-multipart pytest httpx
+          /tmp/venv/bin/python -m pytest -q test_axml.py test_publish.py
