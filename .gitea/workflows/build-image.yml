@@ -1,0 +1,49 @@
+name: build-image
+
+# Build + push the store backend image, then bump sutliff-cluster so Flux
+# deploys it. Same reusable pipelines as the other homelab services.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'server.py'
+      - 'axml.py'
+      - 'ca.crt'
+      - 'Dockerfile'
+      - '.gitea/workflows/build-image.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: reeds/ci-pipelines/.gitea/workflows/build-python.yml@main
+    with:
+      image: reeds/appstore
+    secrets: inherit
+
+  gitops-bump:
+    needs: build
+    uses: reeds/ci-pipelines/.gitea/workflows/gitops-bump.yml@main
+    with:
+      image: reeds/appstore
+      service: appstore
+      sha: ${{ github.sha }}
+    secrets: inherit
+
+  test:
+    runs-on: [self-hosted]
+    container:
+      image: python:3.12-slim
+      options: --user root -v build-cache:/cache
+    env:
+      PIP_CACHE_DIR: /cache/pip
+    steps:
+      - uses: actions/checkout@v4
+      # The AXML reader is a binary parser: it fails by returning None, never by
+      # raising, so malformed-input tests are the only thing that keeps a wrong
+      # versionCode out of the catalog. The real-APK catalog tests skip here
+      # (no APKs in the repo) and run wherever APK_DIR is provided.
+      - name: Unit tests (axml + publish enforcement)
+        run: |
+          set -eu
+          pip install --quiet fastapi python-multipart pytest httpx
+          python3 -m pytest -q test_axml.py test_publish.py

@@ -276,31 +276,67 @@ async def publish(store_dir: str, file: str,
         raise HTTPException(400, "manifest missing app")
     dest = DATA / "apk" / store_dir
     dest.mkdir(parents=True, exist_ok=True)
-    # overwrite-in-place: keep a .prev of the last build for rollback
+    # Stage first, validate, then move into place: a rejected publish must
+    # never clobber the APK the store is currently serving.
+    staging = DATA / "apk" / f".staging-{store_dir}"
+    staging.mkdir(parents=True, exist_ok=True)
+    staged = staging / file
+    with staged.open("wb") as fh:
+        shutil.copyfileobj(payload.file, fh)
+
+    # versionCode is derived from the bytes being published, always.
+    vc = apk_version_code(staged)
+    if vc is None:
+        staged.unlink(missing_ok=True)
+        raise HTTPException(422, "cannot read versionCode from the uploaded APK "
+                                 "(unparseable AndroidManifest) — refusing to publish blind")
+
+    # Monotonicity: Android itself refuses a non-increasing versionCode, so a
+    # publish that would regress or duplicate only creates a permanently
+    # un-installable catalog entry. Same code is allowed only for the exact
+    # same bytes (idempotent re-publish of an unchanged build).
     target = dest / file
+    prev_manifest = {}
+    try:
+        prev_manifest = json.loads(manifest_path(pkg).read_text())
+    except Exception:
+        pass
+    prev_vc = prev_manifest.get("versionCode")
+    if isinstance(prev_vc, int) and prev_vc:
+        if vc < prev_vc:
+            staged.unlink(missing_ok=True)
+            raise HTTPException(409, f"{pkg}: uploaded versionCode {vc} < already-published {prev_vc} "
+                                     f"(Android would reject the install)")
+        if vc == prev_vc:
+            prev_sha = prev_manifest.get("sha256")
+            new_sha = apk_facts(staged).get("sha256")
+            if prev_sha and new_sha and prev_sha != new_sha:
+                staged.unlink(missing_ok=True)
+                raise HTTPException(409, f"{pkg}: versionCode {vc} is already published with different "
+                                         f"bytes (sha256 {prev_sha[:12]} != {new_sha[:12]}) — bump the "
+                                         f"version (tag or new commit) before publishing")
+
+    # CI's cross-check is advisory: log disagreement, the APK wins.
+    sent = m.get("versionCode")
+    if sent is not None:
+        try:
+            if int(sent) != vc:
+                print(f"warn: {pkg} manifest versionCode {sent} != APK {vc}; using APK")
+        except (TypeError, ValueError):
+            print(f"warn: {pkg} manifest versionCode {sent!r} is not an int; using APK {vc}")
+
+    # overwrite-in-place: keep a .prev of the last build for rollback
     if target.exists():
         shutil.copy2(target, dest / f"{file}.prev")
-    with target.open("wb") as fh:
-        shutil.copyfileobj(payload.file, fh)
+    os.replace(staged, target)
     m.update({
         "apk": f"apk/{store_dir}/{file}",
         "size": target.stat().st_size,
         "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "versionCode": vc,
     })
-    # sha256 is always computed here — it is cheap and exact.
+    # sha256 is always computed here from the stored bytes.
     m.update(apk_facts(target))
-    # versionCode: prefer reading the APK, but the appstore image has no
-    # Android SDK, so that usually yields nothing. CI sends the real value
-    # (it has aapt2); accept it. Order matters: if both are available and
-    # disagree, the APK wins and we log it.
-    vc = apk_version_code(target)
-    if vc is None:
-        sent = m.get("versionCode")
-        vc = int(sent) if sent is not None else None
-    elif m.get("versionCode") is not None and int(m["versionCode"]) != vc:
-        print(f"warn: {pkg} manifest versionCode {m['versionCode']} != APK {vc}; using APK")
-    if vc is not None:
-        m["versionCode"] = vc
     vdir = DATA / "version"
     vdir.mkdir(exist_ok=True)
     (vdir / f"{pkg}.json").write_text(json.dumps(m, indent=2))
